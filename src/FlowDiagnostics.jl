@@ -13,36 +13,35 @@ once for repeated solves. `solve_flow_diagnostics` computes TOF and tracers.
 step when no simulation result is available.
 """
 module FlowDiagnostics
-    using JutulDarcy
-    using Jutul
-    using SparseArrays
-    using LinearAlgebra
+    import JutulDarcy
 
-    import JutulDarcy:
-        reservoir_model,
-        reservoir_domain,
-        number_of_phases,
-        get_phases,
-        setup_parameters,
-        pore_volume,
-        model_or_domain_is_well,
-        ReservoirSimResult,
-        darcy_phase_volume_fluxes,
-        eachphase
+    if isdefined(JutulDarcy, :FlowDiagnostics)
+        using JutulDarcy.FlowDiagnostics: FlowDiagnosticsSetup, FlowDiagnosticsResult,
+            PreparedFlowDiagnostics, setup_flow_diagnostics, prepare_flow_diagnostics,
+            update_flow_diagnostics!, solve_flow_diagnostics, solve_flow_diagnostics!,
+            flow_diagnostics_all_states, prepare_pressure_flow_diagnostics,
+            solve_pressure_flow_diagnostics, solve_pressure_flow_diagnostics!
+    else
+        using JutulDarcy
+        using Jutul
+        using SparseArrays
+        using LinearAlgebra
+        import JutulDarcy: reservoir_model, reservoir_domain, number_of_phases,
+            get_phases, setup_parameters, model_or_domain_is_well, ReservoirSimResult,
+            darcy_phase_volume_fluxes, eachphase
+        import Jutul: number_of_cells, physical_representation
 
-    import Jutul:
-        number_of_cells,
-        number_of_faces,
-        physical_representation
-
-    include("FlowDiagnostics/types.jl")
-    include("FlowDiagnostics/setup.jl")
-    include("FlowDiagnostics/solve.jl")
-    include("FlowDiagnostics/reordered.jl")
-    include("FlowDiagnostics/pressure.jl")
+        include("FlowDiagnostics/types.jl")
+        include("FlowDiagnostics/setup.jl")
+        include("FlowDiagnostics/solve.jl")
+        include("FlowDiagnostics/reordered.jl")
+        include("FlowDiagnostics/pressure.jl")
+    end
 
     export FlowDiagnosticsSetup, FlowDiagnosticsResult, PreparedFlowDiagnostics
     export setup_flow_diagnostics, prepare_flow_diagnostics, solve_flow_diagnostics
+    export update_flow_diagnostics!, solve_flow_diagnostics!
     export flow_diagnostics_all_states, solve_pressure_flow_diagnostics
+    export prepare_pressure_flow_diagnostics, solve_pressure_flow_diagnostics!
 
 end

@@ -3,9 +3,6 @@ using Jutul
 using JutulDarcy
 using FlowDiagnostics
 
-# Simple mean function for the test
-_mean(x) = sum(x) / length(x)
-
 @testset "FlowDiagnostics" begin
 
     # -----------------------------------------------------------------------
@@ -43,8 +40,8 @@ _mean(x) = sum(x) / length(x)
     tot_time = 365.25 * 86400.0   # 1 year in seconds
     irate    = sum(pv) / tot_time  # m³/s
 
-    inj_src  = SourceTerm(1,   irate)
-    prod_src = SourceTerm(nx, -irate)
+    inj_src  = SourceTerm(1,   irate; type = JutulDarcy.VolumeSource)
+    prod_src = SourceTerm(nx, -irate; type = JutulDarcy.VolumeSource)
     # Forces: wrap reservoir forces in the MultiModel format
     res_forces = setup_forces(rmodel, sources = [inj_src, prod_src])
     forces     = setup_forces(model, Reservoir = res_forces)
@@ -89,21 +86,8 @@ _mean(x) = sum(x) / length(x)
         @test isempty(diag.forward_tof_by_well)
         @test isempty(diag.backward_tof_by_well)
 
-        # Forward TOF: injector cell = 0, increases towards producer
-        @test diag.forward_tof[1] ≈ 0.0 atol=1e-10
-        @test diag.forward_tof[end] > diag.forward_tof[1]
-
-        # Backward TOF: producer cell = 0, increases towards injector
-        @test diag.backward_tof[end] ≈ 0.0 atol=1e-10
-        @test diag.backward_tof[1] > diag.backward_tof[end]
-
-        # Total pore volume = integral of flux × TOF (Lorenz coefficient check)
-        # For a perfectly uniform 1-D system, mean TOF ≈ pore_volume / injection_rate
-        mean_fwd = _mean(diag.forward_tof[isfinite.(diag.forward_tof)])
-        pv_total = sum(setup.pore_volume)
-        inj_rate = first(values(setup.injector_rates))
-        expected_mean_tof = pv_total / inj_rate
-        @test abs(mean_fwd - expected_mean_tof) / expected_mean_tof < 0.8
+        @test diag.forward_tof ≈ cumsum(setup.pore_volume) ./ irate rtol=1e-3
+        @test reverse(diag.backward_tof) ≈ cumsum(reverse(setup.pore_volume)) ./ irate rtol=1e-3
     end
 
     @testset "tracer concentrations" begin
@@ -140,6 +124,22 @@ _mean(x) = sum(x) / length(x)
         @test diag isa FlowDiagnosticsResult
     end
 
+    @testset "Report forces for saved ministeps" begin
+        reversed = setup_reservoir_forces(model; sources = [
+            SourceTerm(nx, irate; type = JutulDarcy.VolumeSource),
+            SourceTerm(1, -irate; type = JutulDarcy.VolumeSource)])
+        schedule = [forces, reversed]
+        report_steps = [dt[1], dt[1]]
+        case = JutulCase(model, report_steps, schedule; state0)
+        run = simulate_reservoir(case; output_substates = true,
+            max_timestep = dt[1] / 2, info_level = -1)
+        _, _, reports = Jutul.expand_to_ministeps(run.result)
+        last_first = findlast(==(1), reports)
+        @test last_first > 1
+        @test setup_flow_diagnostics(run, case; step_index = last_first).injector_cells[:Source_1] == [1]
+        @test setup_flow_diagnostics(run, case; step_index = last_first + 1).injector_cells[:Source_1] == [nx]
+    end
+
     @testset "case workflow and pressure velocity" begin
         case = JutulCase(model, dt, forces; state0 = state0)
         diagnostics = flow_diagnostics_all_states(case, result;
@@ -153,7 +153,7 @@ _mean(x) = sum(x) / length(x)
         pressure = solve_pressure_flow_diagnostics(case; dt = dt[1],
             compute_tracers = false, compute_well_tof = true)
         @test length(pressure.setup.q) == number_of_faces(domain)
-        @test all(isfinite, pressure.setup.q)
+        @test abs.(pressure.setup.q) ≈ fill(irate, length(pressure.setup.q)) rtol=1e-3
         @test pressure.diagnostics isa FlowDiagnosticsResult
         @test length(pressure.diagnostics.forward_tof_by_well) == 1
 
@@ -176,6 +176,32 @@ _mean(x) = sum(x) / length(x)
             compute_tracers = false)
         @test length(two_pressure.setup.q) == number_of_faces(domain)
         @test all(isfinite, two_pressure.setup.q)
+    end
+
+    @testset "Pressure workspace with moved, added and removed completions" begin
+        no_wells = JutulCase(model, [dt[1]], setup_forces(model); state0)
+        workspace = prepare_pressure_flow_diagnostics(no_wells)
+        first_rates = Dict(:I => [1 => irate], :P => [nx => -irate])
+        first = solve_pressure_flow_diagnostics!(workspace; well_rates = first_rates)
+        original_q = copy(first.setup.q)
+        original_tof = copy(first.diagnostics.forward_tof)
+        simulator = workspace.simulator
+        jacobian = workspace.diagnostics.forward.matrix
+        moved_rates = Dict(:I => [2 => irate], :P => [nx => -irate/2], :P2 => [nx-1 => -irate/2])
+        moved = solve_pressure_flow_diagnostics!(workspace; well_rates = moved_rates)
+        fresh = solve_pressure_flow_diagnostics(no_wells; well_rates = moved_rates)
+        @test first.setup.q === moved.setup.q
+        @test first.diagnostics === moved.diagnostics
+        @test simulator === workspace.simulator
+        @test jacobian === workspace.diagnostics.forward.matrix
+        @test moved.setup.q ≈ fresh.setup.q
+        @test moved.diagnostics.forward_tof ≈ fresh.diagnostics.forward_tof
+        @test abs(moved.setup.q[1]) < abs(original_q[1]) * 0.01
+        @test Set(keys(moved.diagnostics.producer_tracers)) == Set((:P, :P2))
+        restored = solve_pressure_flow_diagnostics!(workspace; well_rates = first_rates)
+        @test restored.setup.q ≈ original_q
+        @test restored.diagnostics.forward_tof ≈ original_tof
+        @test !haskey(restored.diagnostics.producer_tracers, :P2)
     end
 
     @testset "max_tof for disconnected cells" begin
@@ -234,16 +260,16 @@ end
     @test isempty(result.producer_tracers)
     @test Set(keys(result.forward_tof_by_well)) == Set((:I1, :I2))
     @test Set(keys(result.backward_tof_by_well)) == Set((:P1, :P2))
-    @test result.forward_tof_by_well[:I1][4] ≈ 2.0
-    @test result.forward_tof_by_well[:I2][4] ≈ 1.0
-    @test result.backward_tof_by_well[:P1][4] ≈ 1.0
-    @test result.backward_tof_by_well[:P2][4] ≈ 1.0
+    @test result.forward_tof_by_well[:I1][4] ≈ 3.0
+    @test result.forward_tof_by_well[:I2][4] ≈ 2.0
+    @test result.backward_tof_by_well[:P1][4] ≈ 2.0
+    @test result.backward_tof_by_well[:P2][4] ≈ 2.0
     @test isinf(result.forward_tof_by_well[:I1][2])
     @test isinf(result.backward_tof_by_well[:P1][6])
 
     ordered = solve_flow_diagnostics(setup; solver = :reordered,
         compute_well_tof = true, max_tof = 100.0)
-    @test ordered.forward_tof_by_well[:I1][4] ≈ 2.0
+    @test ordered.forward_tof_by_well[:I1][4] ≈ 3.0
     @test ordered.backward_tof_by_well[:P1][6] == 100.0
 end
 
@@ -251,7 +277,7 @@ end
     # 1 -> 2 -> 3 -> 1 is a cycle. Cell 1 has an injector boundary;
     # cell 3 connects to a producer at cell 4.
     neighbors = [1 2 3 3; 2 3 1 4]
-    flux = [1.0, 1.0, 0.25, 0.75]
+    flux = [1.0, 1.5, 0.25, 1.25]
     wells = Dict(:I => [1, 2], :P => [4])
     directions = Dict(:I => :injector, :P => :producer)
     setup = FlowDiagnosticsSetup(nothing, neighbors, flux, ones(4),
@@ -265,9 +291,9 @@ end
     @test direct.injector_tracers[:I] ≈ ordered.injector_tracers[:I]
     @test haskey(direct.injector_tracers, :I_perf_1)
     @test haskey(direct.injector_tracers, :I_perf_2)
-    @test direct.injector_tracers[:I_perf_1][1] == 1.0
-    @test direct.injector_tracers[:I_perf_1][2] == 0.0
-    @test direct.injector_tracers[:I_perf_2][2] == 1.0
+    @test direct.injector_tracers[:I_perf_1][1] ≈ 0.9
+    @test direct.injector_tracers[:I_perf_1][2] ≈ 0.6
+    @test direct.injector_tracers[:I_perf_1] + direct.injector_tracers[:I_perf_2] ≈ ones(4)
 
     switched_forces = (
         Facility = (control = Dict(
@@ -298,4 +324,37 @@ end
         compute_tracers = false, max_tof = Inf)
     @test all(isinf, closed.forward_tof)
     @test all(isinf, closed.backward_tof)
+end
+
+@testset "Flux weighting and fixed-grid updates" begin
+    neighbors = [1 2; 2 3]
+    cells = Dict(:I => [1, 1], :P => [3])
+    rates = Dict(:I => [0.25, 0.75], :P => [-1.0])
+    sources = Dict{Symbol, Pair{Int, Float64}}()
+    setup = FlowDiagnosticsSetup(nothing, neighbors, ones(2), ones(3),
+        cells, Dict{Symbol, Symbol}(), sources; perforation_rates = rates)
+    work = prepare_flow_diagnostics(setup)
+    original = solve_flow_diagnostics(work; perforation_tracers = :I)
+    @test original.forward_tof ≈ [1.0, 2.0, 3.0]
+    @test original.injector_tracers[:I_perf_1] ≈ fill(0.25, 3)
+    @test original.injector_tracers[:I_perf_2] ≈ fill(0.75, 3)
+    live = solve_flow_diagnostics!(work; perforation_tracers = :I)
+    factor = work.forward.factorization
+    nonzero_storage = work.forward.matrix.nzval
+
+    moved = FlowDiagnosticsSetup(nothing, neighbors, [-1.0, -2.0], ones(3),
+        Dict(:I => [3], :I2 => [3], :P => [1], :P2 => [2]), Dict{Symbol, Symbol}(),
+        sources; perforation_rates = Dict(:I => [0.5], :I2 => [1.5], :P => [-1.0], :P2 => [-1.0]))
+    update_flow_diagnostics!(work, moved)
+    changed = solve_flow_diagnostics!(work; max_tof = Inf)
+    fresh = solve_flow_diagnostics(moved; max_tof = Inf, solver = :reordered)
+    @test work.forward.factorization === factor
+    @test work.forward.matrix.nzval === nonzero_storage
+    @test changed === live
+    @test isapprox(changed.forward_tof, fresh.forward_tof)
+    @test isapprox(changed.backward_tof, fresh.backward_tof)
+    @test changed.injector_tracers[:I] ≈ fill(0.25, 3)
+    @test changed.injector_tracers[:I2] ≈ fill(0.75, 3)
+    @test !haskey(changed.injector_tracers, :I_perf_2)
+    @test original.forward_tof ≈ [1.0, 2.0, 3.0]
 end

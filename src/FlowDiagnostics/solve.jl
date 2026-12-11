@@ -1,157 +1,251 @@
 const DEFAULT_MAX_TOF = 100 * 365.25 * 86400.0
 
-struct PreparedDirection{F}
+# Include both orientations of each face, and every diagonal, in the
+# structural pattern. Moving completions only changes numerical entries.
+struct FlowDiagnosticsGrid
+    neighbors::Matrix{Int}
+    diagonal::Vector{Int}
+    left_to_right::Vector{Int}
+    right_to_left::Vector{Int}
+end
+
+function FlowDiagnosticsGrid(N, nc)
+    size(N, 1) == 2 || throw(DimensionMismatch("Expected two cells per face"))
+    left, right = eachrow(N)
+    for (l, r) in zip(left, right)
+        1 <= l <= nc && 1 <= r <= nc && l != r ||
+            throw(ArgumentError("Invalid internal face between cells $l and $r"))
+    end
+    cells = 1:nc
+    pattern = sparse(vcat(cells, right, left), vcat(cells, left, right),
+        ones(nc + 2length(left)), nc, nc)
+    rows = rowvals(pattern)
+    entry(row, col) = searchsortedfirst(rows, row, pattern.colptr[col],
+        pattern.colptr[col + 1] - 1, Base.Order.Forward)
+    grid = FlowDiagnosticsGrid(Matrix(N), [entry(c, c) for c in cells],
+        [entry(r, l) for (l, r) in zip(left, right)],
+        [entry(l, r) for (l, r) in zip(left, right)])
+    return grid, pattern
+end
+
+mutable struct PreparedDirection
     matrix::SparseMatrixCSC{Float64, Int}
-    boundary::BitVector
-    solvable::Vector{Int}
-    local_index::Vector{Int}
-    factorization::F
+    factorization
+    inlet::Vector{Float64}
+    reachable::BitVector
+    queue::Vector{Int}
+end
+
+function PreparedDirection(matrix)
+    nc = size(matrix, 1)
+    queue = Int[]
+    sizehint!(queue, nc)
+    return PreparedDirection(matrix, nothing, zeros(nc), falses(nc), queue)
+end
+
+"""Grid, factorization, and solve buffers for repeated flow diagnostics. Use one per task."""
+mutable struct PreparedFlowDiagnostics
+    setup::FlowDiagnosticsSetup
+    forces
+    grid::FlowDiagnosticsGrid
+    solver::Symbol
+    forward::PreparedDirection
+    backward::PreparedDirection
+    injector_cells::Dict{Symbol, Vector{Int}}
+    producer_cells::Dict{Symbol, Vector{Int}}
+    inferred_rate::Vector{Float64}
+    inlet_counts::Vector{Int}
+    outlet_counts::Vector{Int}
+    rhs::Vector{Float64}
+    concentration::Vector{Float64}
+    result::FlowDiagnosticsResult
+    available_outputs::Vector{Vector{Float64}}
 end
 
 """
     prepare_flow_diagnostics(setup; forces=nothing, solver=:direct)
 
-Assemble the upwind systems once and factorize each direction once. Pass the
-returned context to `solve_flow_diagnostics` for repeated solves. `forces` can
-override the well controls captured at setup time. Use `solver=:reordered` for
-the optional graph ordered solver with strongly connected components.
+Prepare both directions for repeated solves. The direct solver supports
+refactorization on a fixed grid through [`update_flow_diagnostics!`](@ref).
+The reordered solver builds a new graph ordering when the flow is updated.
 """
 function prepare_flow_diagnostics(setup::FlowDiagnosticsSetup;
         forces = nothing, solver::Symbol = :direct)
-    injectors, producers = active_cells(setup, forces)
-    forward_matrix = upwind_matrix(setup, false, producers, setup.producer_rates)
-    backward_matrix = upwind_matrix(setup, true, injectors, setup.injector_rates)
-    forward = prepare_direction(forward_matrix, injectors, solver)
-    backward = prepare_direction(backward_matrix, producers, solver)
-    return PreparedFlowDiagnostics(setup, forward, backward, injectors, producers)
-end
-
-function active_cells(setup, forces)
-    injectors = Dict{Symbol, Vector{Int}}()
-    producers = Dict{Symbol, Vector{Int}}()
-    for (name, cells) in setup.well_cells
-        direction = get(setup.well_directions, name, :disabled)
-        if !isnothing(forces)
-            control = get_well_control(forces, name)
-            if control isa InjectorControl
-                direction = :injector
-            elseif control isa ProducerControl
-                direction = :producer
-            else
-                direction = :disabled
-            end
-        end
-        if direction == :injector
-            injectors[name] = cells
-        elseif direction == :producer
-            producers[name] = cells
-        end
-    end
-    for (name, source) in setup.source_rates
-        cell, rate = source
-        if rate > 0
-            injectors[name] = [cell]
-        else
-            producers[name] = [cell]
-        end
-    end
-    # The legacy positional constructor has no source topology.
-    if isempty(setup.well_cells) && isempty(setup.source_rates)
-        merge!(injectors, setup.injector_cells)
-        merge!(producers, setup.producer_cells)
-    end
-    return injectors, producers
-end
-
-function upwind_matrix(setup, reverse::Bool, sinks, legacy_rates)
-    neighbors = setup.N
+    solver in (:direct, :reordered) || throw(ArgumentError("solver must be :direct or :reordered"))
     nc = length(setup.pore_volume)
-    nf = length(setup.q)
-    sink_entries = sum(length, values(sinks); init = 0)
-    rows = Vector{Int}(undef, 2nf + sink_entries)
-    cols = similar(rows)
-    coefficients = Vector{Float64}(undef, length(rows))
-    divergence = zeros(nc)
-    entries = 0
-    for face in 1:nf
-        left = neighbors[1, face]
-        right = neighbors[2, face]
-        flux = setup.q[face]
-        if reverse
-            flux = -flux
-        end
-        if flux == 0
-            continue
-        end
-        upstream = left
-        downstream = right
-        if flux < 0
-            upstream = right
-            downstream = left
-            flux = -flux
-        end
-        entries += 1
-        rows[entries] = upstream
-        cols[entries] = upstream
-        coefficients[entries] = flux
-        entries += 1
-        rows[entries] = downstream
-        cols[entries] = upstream
-        coefficients[entries] = -flux
-        divergence[upstream] += flux
-        divergence[downstream] -= flux
+    nc > 0 || throw(ArgumentError("Expected at least one reservoir cell"))
+    grid, pattern = FlowDiagnosticsGrid(setup.N, nc)
+    workspace = PreparedFlowDiagnostics(setup, forces, grid, solver, PreparedDirection(pattern),
+        PreparedDirection(copy(pattern)), Dict(), Dict(), zeros(nc), zeros(Int, nc),
+        zeros(Int, nc), zeros(nc), zeros(nc), FlowDiagnosticsResult(nc),
+        Vector{Float64}[])
+    return update_flow_diagnostics!(workspace, setup; forces)
+end
+
+"""
+    update_flow_diagnostics!(workspace, setup=workspace.setup; forces=nothing)
+
+Update face fluxes, pore volumes, sources, and wells on the same grid. The
+direct solver reuses the sparse matrix structure and symbolic LU. Call this
+after mutating any inputs. If supplied, `forces` reclassifies the wells and
+infers their rates from the fixed flow field. Use a new pressure solve to
+compute the flow field for a changed operating scenario.
+"""
+function update_flow_diagnostics!(workspace::PreparedFlowDiagnostics,
+        setup::FlowDiagnosticsSetup = workspace.setup; forces = nothing)
+    nc = length(workspace.rhs)
+    grid = workspace.grid
+    grid.neighbors == setup.N && length(setup.pore_volume) == nc ||
+        throw(ArgumentError("A flow diagnostics workspace requires the same grid"))
+    length(setup.q) == size(grid.neighbors, 2) ||
+        throw(DimensionMismatch("Expected one flux per internal face"))
+    all(isfinite, setup.q) || throw(ArgumentError("Face fluxes must be finite"))
+    all(pv -> isfinite(pv) && pv >= 0, setup.pore_volume) ||
+        throw(ArgumentError("Pore volumes must be finite and nonnegative"))
+
+    remaining = workspace.inferred_rate
+    in_counts, out_counts = workspace.inlet_counts, workspace.outlet_counts
+    inflow, outflow = workspace.forward.inlet, workspace.backward.inlet
+    fill!(remaining, 0.0)
+    fill!(in_counts, 0)
+    fill!(out_counts, 0)
+    fill!(inflow, 0.0)
+    fill!(outflow, 0.0)
+    empty!(workspace.injector_cells)
+    empty!(workspace.producer_cells)
+    for face in eachindex(setup.q)
+        q = setup.q[face]
+        remaining[grid.neighbors[1, face]] += q
+        remaining[grid.neighbors[2, face]] -= q
     end
-    # Source terms may be mass rates, and well controls may specify surface
-    # rates or BHP. Use the local volume-flux imbalance to close sink rows;
-    # it never determines whether a source or well is an injector or producer.
-    for (name, cells) in sinks
-        for cell in unique(cells)
-            rate = 0.0
-            if haskey(setup.source_rates, name)
-                rate = max(-divergence[cell], 0.0)
-            elseif haskey(legacy_rates, name)
-                rate = legacy_rates[name] / length(cells)
+    for (name, (cell, rate)) in setup.source_rates
+        haskey(setup.well_cells, name) && throw(ArgumentError("Duplicate source and well name $name"))
+        add_completion_rate!(inflow, outflow, remaining, cell, rate)
+    end
+    for (name, cells) in setup.well_cells
+        rates = well_perforation_rates(setup, forces, name)
+        if isnothing(rates)
+            direction = well_direction(setup, forces, name)
+            if direction == :injector
+                workspace.injector_cells[name] = cells
+                counts = in_counts
+            elseif direction == :producer
+                workspace.producer_cells[name] = cells
+                counts = out_counts
             else
-                rate = max(-divergence[cell], 0.0)
+                continue
             end
-            if rate > 0
-                entries += 1
-                rows[entries] = cell
-                cols[entries] = cell
-                coefficients[entries] = rate
+            mask = well_mask(forces, name)
+            for (i, cell) in enumerate(cells)
+                if completion_is_open(mask, i)
+                    counts[cell] += 1
+                end
             end
+        else
+            length(rates) == length(cells) ||
+                throw(DimensionMismatch("One rate is required per completion of $name"))
+            for (cell, rate) in zip(cells, rates)
+                add_completion_rate!(inflow, outflow, remaining, cell, rate)
+            end
+            any(>(0), rates) && (workspace.injector_cells[name] = cells)
+            any(<(0), rates) && (workspace.producer_cells[name] = cells)
         end
     end
-    resize!(rows, entries)
-    resize!(cols, entries)
-    resize!(coefficients, entries)
-    return sparse(rows, cols, coefficients, nc, nc)
-end
-
-function boundary_mask(cells, nc)
-    mask = falses(nc)
-    for perforations in values(cells)
-        for cell in perforations
-            checkbounds(mask, cell)
-            mask[cell] = true
+    for cell in eachindex(remaining)
+        rate = remaining[cell]
+        if rate > 0 && in_counts[cell] > 0
+            inflow[cell] += rate
+            remaining[cell] = rate / in_counts[cell]
+        elseif rate < 0 && out_counts[cell] > 0
+            outflow[cell] -= rate
+            remaining[cell] = rate / out_counts[cell]
+        else
+            remaining[cell] = 0.0
         end
     end
-    return mask
+    prepare_direction!(workspace.forward, grid, setup.q, workspace.solver, false)
+    prepare_direction!(workspace.backward, grid, setup.q, workspace.solver, true)
+    workspace.setup = setup
+    workspace.forces = forces
+    return workspace
 end
 
-function reachable_cells(matrix, boundary)
-    nc = size(matrix, 1)
-    reachable = copy(boundary)
-    queue = findall(boundary)
-    first_item = 1
-    rows = rowvals(matrix)
+function add_completion_rate!(inflow, outflow, remaining, cell, rate)
+    isfinite(rate) || throw(ArgumentError("Completion rates must be finite"))
+    remaining[cell] -= rate
+    inflow[cell] += max(rate, 0.0)
+    outflow[cell] += max(-rate, 0.0)
+    return nothing
+end
+
+well_perforation_rates(setup, ::Nothing, name) = get(setup.perforation_rates, name, nothing)
+well_perforation_rates(setup, forces, name) = nothing
+
+well_direction(setup, ::Nothing, name) = get(setup.well_directions, name, :disabled)
+well_direction(setup, forces, name) = control_direction(get_well_control(forces, name))
+
+function prepare_direction!(direction, grid, flux, solver, reverse_flow)
+    matrix = direction.matrix
     values = nonzeros(matrix)
+    fill!(values, 0.0)
+    for face in eachindex(flux)
+        q = reverse_flow ? -flux[face] : flux[face]
+        if q > 0
+            values[grid.left_to_right[face]] -= q
+        elseif q < 0
+            values[grid.right_to_left[face]] += q
+        end
+    end
+    mark_reachable!(direction)
+    rows = rowvals(matrix)
+    reachable = direction.reachable
+    for cell in eachindex(reachable)
+        values[grid.diagonal[cell]] = reachable[cell] ? direction.inlet[cell] : 1.0
+    end
+    # Incoming flux plus external inflow gives the upwind discretization
+    # of v·∇. For balanced flow this equals outgoing flux plus the sink.
+    for col in eachindex(reachable)
+        for entry in nzrange(matrix, col)
+            row = rows[entry]
+            if row != col
+                if reachable[row]
+                    values[grid.diagonal[row]] -= values[entry]
+                end
+                if !(reachable[row] && reachable[col])
+                    values[entry] = 0.0
+                end
+            end
+        end
+    end
+    if solver == :direct
+        if isnothing(direction.factorization)
+            direction.factorization = lu(matrix)
+        else
+            lu!(direction.factorization, matrix)
+        end
+    else
+        cells = collect(eachindex(reachable))
+        direction.factorization = prepare_reordered(matrix, cells, cells)
+    end
+    return direction
+end
+
+function mark_reachable!(direction)
+    reachable, queue = direction.reachable, direction.queue
+    empty!(queue)
+    for cell in eachindex(reachable)
+        reachable[cell] = direction.inlet[cell] > 0
+        reachable[cell] && push!(queue, cell)
+    end
+    matrix = direction.matrix
+    rows, values = rowvals(matrix), nonzeros(matrix)
+    first_item = 1
     while first_item <= length(queue)
         cell = queue[first_item]
         first_item += 1
-        for index in nzrange(matrix, cell)
-            neighbor = rows[index]
-            if neighbor != cell && values[index] < 0 && !reachable[neighbor]
+        for entry in nzrange(matrix, cell)
+            neighbor = rows[entry]
+            if values[entry] < 0 && !reachable[neighbor]
                 reachable[neighbor] = true
                 push!(queue, neighbor)
             end
@@ -160,134 +254,60 @@ function reachable_cells(matrix, boundary)
     return reachable
 end
 
-function prepare_direction(matrix, cells, solver)
-    nc = size(matrix, 1)
-    boundary = boundary_mask(cells, nc)
-    reachable = reachable_cells(matrix, boundary)
-    local_index = zeros(Int, nc)
-    solvable = Int[]
-    for cell in 1:nc
-        if reachable[cell] && !boundary[cell] && matrix[cell, cell] > 0
-            push!(solvable, cell)
-            local_index[cell] = length(solvable)
-        end
-    end
-    if solver == :direct
-        if isempty(solvable)
-            factor = nothing
-        else
-            factor = lu(matrix[solvable, solvable])
-        end
-    elseif solver == :reordered
-        factor = prepare_reordered(matrix, solvable, local_index)
-    else
-        throw(ArgumentError("solver must be :direct or :reordered"))
-    end
-    return PreparedDirection(matrix, boundary, solvable, local_index, factor)
-end
-
-boundary_value(::Nothing, cell) = 0.0
-boundary_value(values::AbstractVector, cell) = values[cell]
-
-function solve_direction(direction::PreparedDirection, rhs::AbstractVector,
-        boundary_values, fallback::Float64; tracer::Bool = false)
-    nc = size(direction.matrix, 1)
-    solution = fill(fallback, nc)
-    for cell in 1:nc
-        if direction.boundary[cell]
-            solution[cell] = boundary_value(boundary_values, cell)
-        end
-    end
-    isempty(direction.solvable) && return solution
-    reduced_rhs = Vector{Float64}(undef, length(direction.solvable))
-    for (position, cell) in enumerate(direction.solvable)
-        reduced_rhs[position] = rhs[cell]
-    end
-    rows = rowvals(direction.matrix)
-    values = nonzeros(direction.matrix)
-    for cell in 1:nc
-        value = boundary_value(boundary_values, cell)
-        if direction.boundary[cell] && value != 0
-            for index in nzrange(direction.matrix, cell)
-                position = direction.local_index[rows[index]]
-                if position != 0
-                    reduced_rhs[position] -= values[index] * value
-                end
-            end
-        end
-    end
-    solved = solve_reduced(direction, reduced_rhs)
-    for (position, cell) in enumerate(direction.solvable)
-        if tracer
-            solution[cell] = clamp(solved[position], 0.0, 1.0)
-        else
-            solution[cell] = max(solved[position], 0.0)
-        end
-    end
-    return solution
-end
-
-solve_reduced(direction::PreparedDirection, rhs) = direction.factorization \ rhs
+solve_reduced!(out, factor, rhs) = ldiv!(out, factor, rhs)
 
 """
-    solve_flow_diagnostics(setup_or_prepared; compute_tracers=true,
-        compute_well_tof=false,
-        perforation_tracers=nothing, max_tof=DEFAULT_MAX_TOF,
-        solver=:direct, forces=nothing)
+    solve_flow_diagnostics(setup_or_workspace; compute_tracers=true,
+        compute_well_tof=false, perforation_tracers=nothing, max_tof=DEFAULT_MAX_TOF)
 
-Compute TOF and one tracer per active well. With `compute_well_tof=true`, also
-compute conditional forward TOF for each injector and backward TOF for each
-producer. These are keyed by well name in `forward_tof_by_well` and
-`backward_tof_by_well`. Cells not reached by a well receive `max_tof`.
-Set `perforation_tracers` to a well name, a vector of well names, or `:all`
-to add a separate tracer for every perforation of those wells. Perforation
-keys are `:W_perf_1`, `:W_perf_2`, etc.
+Return an owned snapshot with cell-average forward and backward TOF. Tracers
+are weighted by connection volume rates. With `compute_well_tof=true`,
+each conditional TOF is the first tracer moment divided by concentration.
+Unreached cells receive `max_tof`. Set `perforation_tracers` to `:all`,
+a well name or a collection of names to include individual completions.
 """
 function solve_flow_diagnostics(setup::FlowDiagnosticsSetup;
-        compute_tracers::Bool = true, compute_well_tof::Bool = false,
-        perforation_tracers = nothing,
-        max_tof::Real = DEFAULT_MAX_TOF, solver::Symbol = :direct, forces = nothing)
-    prepared = prepare_flow_diagnostics(setup; forces = forces, solver = solver)
-    return solve_flow_diagnostics(prepared;
-        compute_tracers, compute_well_tof, perforation_tracers, max_tof)
+        solver::Symbol = :direct, forces = nothing, kwargs...)
+    workspace = prepare_flow_diagnostics(setup; solver, forces)
+    return solve_flow_diagnostics!(workspace; kwargs...)
 end
 
-function solve_flow_diagnostics(prepared::PreparedFlowDiagnostics;
+function solve_flow_diagnostics(workspace::PreparedFlowDiagnostics; kwargs...)
+    return deepcopy(solve_flow_diagnostics!(workspace; kwargs...))
+end
+
+"""
+    solve_flow_diagnostics!(workspace; kwargs...)
+
+Solve using the prepared matrices and reusable output buffers. The return
+value belongs to the workspace and is overwritten on the next solve.
+Use [`solve_flow_diagnostics`](@ref) to keep a snapshot.
+"""
+function solve_flow_diagnostics!(workspace::PreparedFlowDiagnostics;
         compute_tracers::Bool = true, compute_well_tof::Bool = false,
-        perforation_tracers = nothing,
-        max_tof::Real = DEFAULT_MAX_TOF)
-    validate_perforation_selection(perforation_tracers, prepared.setup.well_cells)
-    pv = prepared.setup.pore_volume
-    forward = solve_direction(prepared.forward, pv, nothing, Float64(max_tof))
-    backward = solve_direction(prepared.backward, pv, nothing, Float64(max_tof))
-    forward_by_well = Dict{Symbol, Vector{Float64}}()
-    backward_by_well = Dict{Symbol, Vector{Float64}}()
-    injector_tracers = Dict{Symbol, Vector{Float64}}()
-    producer_tracers = Dict{Symbol, Vector{Float64}}()
-    if compute_tracers || compute_well_tof
-        compute_direction_diagnostics!(injector_tracers, forward_by_well,
-            prepared.forward, pv,
-            prepared.injector_cells, prepared.setup.well_cells,
-            perforation_tracers, compute_tracers, compute_well_tof,
-            Float64(max_tof))
-        compute_direction_diagnostics!(producer_tracers, backward_by_well,
-            prepared.backward, pv,
-            prepared.producer_cells, prepared.setup.well_cells,
-            perforation_tracers, compute_tracers, compute_well_tof,
-            Float64(max_tof))
+        perforation_tracers = nothing, max_tof::Real = DEFAULT_MAX_TOF)
+    max_tof >= 0 || throw(ArgumentError("max_tof must be nonnegative"))
+    setup = workspace.setup
+    validate_perforation_selection(perforation_tracers, setup.well_cells)
+    result = workspace.result
+    for outputs in (result.forward_tof_by_well, result.backward_tof_by_well,
+            result.injector_tracers, result.producer_tracers)
+        append!(workspace.available_outputs, values(outputs))
+        empty!(outputs)
     end
-    return FlowDiagnosticsResult(forward, backward, forward_by_well,
-        backward_by_well, injector_tracers, producer_tracers)
+    compute_direction_diagnostics!(workspace, workspace.forward, result.forward_tof,
+        result.injector_tracers, result.forward_tof_by_well, workspace.injector_cells,
+        workspace.forces, 1, compute_tracers, compute_well_tof, perforation_tracers, Float64(max_tof))
+    compute_direction_diagnostics!(workspace, workspace.backward, result.backward_tof,
+        result.producer_tracers, result.backward_tof_by_well, workspace.producer_cells,
+        workspace.forces, -1, compute_tracers, compute_well_tof, perforation_tracers, Float64(max_tof))
+    return result
 end
 
 function validate_perforation_selection(option, wells)
-    if isnothing(option) || option == :all
-        return nothing
-    end
-    names = option
-    if option isa Symbol
-        names = (option,)
-    elseif !(option isa AbstractVector || option isa Tuple)
+    (isnothing(option) || option == :all) && return nothing
+    names = option isa Symbol ? (option,) : option
+    if !(names isa AbstractVector || names isa Tuple)
         throw(ArgumentError("perforation_tracers must be a well name, collection, :all, or nothing"))
     end
     for name in names
@@ -297,50 +317,83 @@ function validate_perforation_selection(option, wells)
 end
 
 function wants_perforation_tracers(option, name)
-    if isnothing(option)
-        return false
-    elseif option == :all || option == name
-        return true
-    elseif option isa Symbol
-        return false
-    elseif option isa AbstractVector || option isa Tuple
-        return name in option
-    end
-    throw(ArgumentError("perforation_tracers must be a well name, collection, :all, or nothing"))
+    return option == :all || option == name ||
+        ((option isa AbstractVector || option isa Tuple) && name in option)
 end
 
-function compute_direction_diagnostics!(tracers, well_tof, direction, pv,
-        cells, wells, option, compute_tracers, compute_well_tof, max_tof)
-    nc = length(pv)
-    rhs = zeros(nc)
-    boundary = zeros(nc)
-    for (name, perforations) in cells
-        fill!(boundary, 0.0)
-        for cell in perforations
-            boundary[cell] = 1.0
+function output_buffer!(workspace, outputs, name)
+    haskey(outputs, name) && throw(ArgumentError("Duplicate tracer name $name"))
+    pool = workspace.available_outputs
+    buffer = isempty(pool) ? similar(workspace.rhs) : pop!(pool)
+    outputs[name] = buffer
+    return buffer
+end
+
+function compute_direction_diagnostics!(workspace, direction, tof, tracers, well_tof,
+        wells, forces, sign, compute_tracers, compute_well_tof, option, max_tof)
+    setup = workspace.setup
+    pv, rhs = setup.pore_volume, workspace.rhs
+    reachable = direction.reachable
+    @. rhs = ifelse(reachable, pv, 0.0)
+    solve_reduced!(tof, direction.factorization, rhs)
+    @. tof = ifelse(reachable, max(tof, 0.0), max_tof)
+    (compute_tracers || compute_well_tof) || return nothing
+
+    for (name, (cell, rate)) in setup.source_rates
+        if sign * rate > 0
+            fill!(rhs, 0.0)
+            rhs[cell] = sign * rate
+            compute_tracer!(workspace, direction, tracers, well_tof, name,
+                compute_tracers, compute_well_tof, max_tof)
         end
-        concentration = solve_direction(direction, rhs, boundary, 0.0; tracer = true)
-        if compute_tracers
-            tracers[name] = concentration
+    end
+    for (name, cells) in wells
+        rates = well_perforation_rates(setup, forces, name)
+        mask = well_mask(forces, name)
+        fill!(rhs, 0.0)
+        for (i, cell) in enumerate(cells)
+            rate = completion_rate(rates, mask, workspace.inferred_rate, i, cell)
+            rhs[cell] += max(sign * rate, 0.0)
         end
-        if compute_well_tof
-            moment = solve_direction(direction, pv .* concentration, nothing, 0.0)
-            times = fill(max_tof, nc)
-            for cell in eachindex(times)
-                if concentration[cell] > 0
-                    times[cell] = moment[cell] / concentration[cell]
-                end
-            end
-            well_tof[name] = times
-        end
-        if compute_tracers && haskey(wells, name) && wants_perforation_tracers(option, name)
-            for (index, cell) in enumerate(perforations)
-                fill!(boundary, 0.0)
-                boundary[cell] = 1.0
-                key = Symbol(name, :_perf_, index)
-                tracers[key] = solve_direction(direction, rhs, boundary, 0.0; tracer = true)
+        compute_tracer!(workspace, direction, tracers, well_tof, name,
+            compute_tracers, compute_well_tof, max_tof)
+        if compute_tracers && wants_perforation_tracers(option, name)
+            for (i, cell) in enumerate(cells)
+                fill!(rhs, 0.0)
+                rate = completion_rate(rates, mask, workspace.inferred_rate, i, cell)
+                rhs[cell] = max(sign * rate, 0.0)
+                key = Symbol(name, :_perf_, i)
+                haskey(setup.well_cells, key) && throw(ArgumentError("Duplicate tracer name $key"))
+                c = output_buffer!(workspace, tracers, key)
+                solve_reduced!(c, direction.factorization, rhs)
+                @. c = clamp(c, 0.0, 1.0)
             end
         end
     end
-    return tracers
+    return nothing
+end
+
+function completion_rate(rates, mask, inferred, i, cell)
+    if !isnothing(rates)
+        return rates[i]
+    end
+    return completion_is_open(mask, i) ? inferred[cell] : 0.0
+end
+
+function compute_tracer!(workspace, direction, tracers, well_tof, name,
+        compute_tracers, compute_well_tof, max_tof)
+    c = compute_tracers ? output_buffer!(workspace, tracers, name) : workspace.concentration
+    rhs = workspace.rhs
+    solve_reduced!(c, direction.factorization, rhs)
+    @. c = clamp(c, 0.0, 1.0)
+    if compute_well_tof
+        @. rhs = workspace.setup.pore_volume * c
+        # Inactive rows are identities and have zero concentration.
+        times = output_buffer!(workspace, well_tof, name)
+        solve_reduced!(times, direction.factorization, rhs)
+        for cell in eachindex(times)
+            times[cell] = c[cell] > 0 ? max(times[cell], 0.0) / c[cell] : max_tof
+        end
+    end
+    return nothing
 end

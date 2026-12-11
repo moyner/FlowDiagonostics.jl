@@ -104,21 +104,18 @@ function prepare_reordered(matrix, solvable, local_index)
     return ReorderedFactor(blocks, factors, outgoing, block_of)
 end
 
-function solve_reduced(direction::PreparedDirection{ReorderedFactor}, rhs)
-    factor = direction.factorization
-    values = zeros(length(rhs))
-    work = copy(rhs)
+function solve_reduced!(values, factor::ReorderedFactor, rhs)
     for (block_index, block) in enumerate(factor.blocks)
         if length(block) == 1
             member = only(block)
-            values[member] = work[member] / factor.factors[block_index]
+            values[member] = rhs[member] / factor.factors[block_index]
         else
-            values[block] = factor.factors[block_index] \ work[block]
+            values[block] = factor.factors[block_index] \ rhs[block]
         end
         for member in block
             for (downstream, coefficient) in factor.outgoing[member]
                 if factor.block_of[downstream] != block_index
-                    work[downstream] -= coefficient * values[member]
+                    rhs[downstream] -= coefficient * values[member]
                 end
             end
         end
